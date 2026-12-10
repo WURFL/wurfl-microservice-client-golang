@@ -547,7 +547,7 @@ func TestLookupRequestWithSpecificCaps(t *testing.T) {
 
 }
 
-// WPC-170
+// Header names are matched case-insensitively.
 func TestLookupHeaderMixedCase(t *testing.T) {
 	client := createTestClient(t)
 	reqCaps := []string{"brand_name", "is_wireless_device", "pointing_method", "model_name"}
@@ -914,6 +914,7 @@ func TestMd5KeyCreation(t *testing.T) {
 	m["User-Agent"] = "Mozilla/5.0 (Linux; Android 4.4.4; SmartTV Build/KTU84P), AppleWebKit/537.36 (KHTML, like Gecko) Chrome/43.0.2357.132, _STB_C001_2017/0.9"
 	m["x-requested-with"] = "org.mozilla.firefox.tv"
 	client := createTestCachedClient(t)
+	client.SetCacheType(CacheTypeMD5Hashed)
 	md5k := client.getUserAgentCacheKey(m)
 	require.NotNil(t, md5k)
 	require.Equal(t, 32, len(md5k))
