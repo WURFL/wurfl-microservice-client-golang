@@ -181,6 +181,37 @@ request, err := http.NewRequest("GET", "www.gitub.com", nil)
 	JSONDeviceData, callerr := ClientConn.LookupRequest(*request)
 ```
 
+# Requirements
+
+Go 1.19 or newer.
+
+# Caching
+
+Caching is off by default. `SetCacheSize(n)` enables two LRU caches: one for header/user-agent lookups (`n` entries) and one for device-id lookups.
+
+- `SetCacheType(wmclient.CacheTypePlain)` (default) uses the header values as cache key. It is the fastest option.
+- `SetCacheType(wmclient.CacheTypeMD5Hashed)` uses the MD5 digest of the header values as cache key. Each key is then 32 bytes, whatever the length of the headers, at the cost of a hash on every lookup.
+- `GetCacheType()` returns the selected cache key type.
+- `GetCacheStats()` and `ResetCacheStats()` give the hit/miss counters.
+
+The `*JSONDeviceData` returned by a lookup can be shared with the cache and with other callers: do not modify it.
+
+# Concurrency
+
+A `WmClient` is safe for concurrent use by multiple goroutines, including the setter methods. `StaticCaps`, `VirtualCaps` and `ImportantHeaders` are set by `Create` and must be treated as read-only.
+
+After `DestroyConnection()`, the client methods return `wmclient.ErrClientClosed`.
+
+# Running the tests
+
+```bash
+go test ./scientiamobile/wmclient/                          # all tests
+go test -race -run 'TestStub' ./scientiamobile/wmclient/    # only the tests that need no WM server
+go test -run x -bench . -benchmem ./scientiamobile/wmclient/
+```
+
+The tests named `TestStub*` and the benchmarks use an in-process stub server. The other tests need a running WURFL Microservice server: set `TEST_WM_HOST` and `TEST_WM_PORT` (default `localhost` and `8080`).
+
 # wmclient APIs
 
 See [wmclient.md](wmclient.md)

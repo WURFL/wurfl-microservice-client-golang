@@ -25,13 +25,12 @@ import (
 	"io/ioutil"
 	"net"
 	"net/http"
+	"net/textproto"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/golang/groupcache/lru"
 )
 
 // userAgentHeader is the User-Agent header name
@@ -42,7 +41,27 @@ const deviceDefaultCacheSize = 20000
 const defaultConnTimeout = time.Duration(10 * time.Second)
 const defaultTransferTimeout = time.Duration(60 * time.Second)
 
+// maximum number of characters of a response body that is copied into an error message
+const maxErrorBodySnippet = 200
+
+// ErrClientClosed is returned by the methods of a WmClient after DestroyConnection has been called.
+var ErrClientClosed = errors.New("wmclient: the client connection has been destroyed")
+
+// CacheType selects how the keys of the headers-based (user-agent) cache are built.
+type CacheType int
+
+const (
+	// CacheTypePlain uses the header values themselves as the cache key. This is the default and the fastest option.
+	CacheTypePlain CacheType = iota
+	// CacheTypeMD5Hashed uses the MD5 hex digest of the header values as the cache key.
+	// Every key then uses 32 bytes, whatever the length of the headers, at the cost of computing the hash on each lookup.
+	CacheTypeMD5Hashed
+)
+
 // WmClient holds http connection data to  WM server and the list of static and virtual capabilities it must return in response.
+//
+// A WmClient is safe for concurrent use by multiple goroutines, including calls to its setter methods.
+// StaticCaps, VirtualCaps and ImportantHeaders are set by Create and must be treated as read-only.
 type WmClient struct {
 	scheme      string
 	host        string
@@ -50,27 +69,33 @@ type WmClient struct {
 	baseURI     string
 	StaticCaps  []string
 	VirtualCaps []string
-	// requested*Caps are used in the lookup requests, accessible via the SetRequested[...] methods
-	requestedStaticCaps  []string
-	requestedVirtualCaps []string
-	httpClient           *http.Client
-	ImportantHeaders     []string
-	deviceCache          *lru.Cache
-	userAgentCache       *lru.Cache
-	lruDeviceCS          sync.Mutex
-	lruUserAgentCS       sync.Mutex
-	connTimeout          time.Duration
-	transferTimeout      time.Duration
-	mkMdMutex            sync.Mutex // protects the data shared data structure below
-	mkModels             []JSONMakeModel
-	deviceMakesMutex     sync.Mutex // protects the data shared data structure below
-	deviceMakes          []string
-	deviceMakesMap       map[string][]JSONModelMktName
+	// requested capabilities used in the lookup requests, set via the SetRequested[...] methods
+	requestedCaps atomic.Pointer[requestedCaps]
+	configMu      sync.Mutex // serializes the setters that read and then replace requestedCaps
+	httpClient    atomic.Pointer[http.Client]
+
+	ImportantHeaders []string
+	// lookup structures derived from ImportantHeaders by Create
+	headerIndex      map[string]int // exact, lower-case and canonical header name -> index in ImportantHeaders
+	canonicalHeaders []string       // canonical MIME form of each ImportantHeaders name, for http.Header access
+	uaKeyPrefix      string         // cache key prefix of a lookup that has only the User-Agent header
+
+	deviceCache    atomic.Pointer[lruCache]
+	userAgentCache atomic.Pointer[lruCache]
+	cacheType      atomic.Int32
+	closed         atomic.Bool
+
+	mkMdMutex        sync.Mutex // protects the data shared data structure below
+	mkModels         []JSONMakeModel
+	deviceMakesMutex sync.Mutex // protects the data shared data structure below
+	deviceMakes      []string
+	deviceMakesMap   map[string][]JSONModelMktName
 
 	deviceOsesMutex sync.Mutex // protects the data shared data structure below
 	deviceOses      []string
 	deviceOsVerMap  map[string][]string
 
+	ltimeMutex  sync.Mutex // protects clientLtime
 	clientLtime string
 
 	// Cache statistics using atomic counters for thread-safe access
@@ -81,9 +106,15 @@ type WmClient struct {
 	cacheLastResetTimestamp int64  // timestamp of the last cache reset
 }
 
+// requestedCaps is an immutable snapshot of the capabilities requested in lookups
+type requestedCaps struct {
+	static  []string
+	virtual []string
+}
+
 // GetAPIVersion returns the version number of WM Client API
 func GetAPIVersion() string {
-	return "2.2.0"
+	return "2.3.0"
 }
 
 // creates a new http.Client with the specified timeouts
@@ -105,7 +136,8 @@ func createHTTPClient(connTimeout time.Duration, transferTimeout time.Duration) 
 	return cl
 }
 
-// Create : creates object, checks for server visibility
+// Create : creates object, checks for server visibility.
+// Leading and trailing "/" characters of BaseURI are ignored.
 func Create(Scheme string, Host string, Port string, BaseURI string) (*WmClient, error) {
 	client := &WmClient{}
 	if len(Scheme) > 0 {
@@ -117,8 +149,9 @@ func Create(Scheme string, Host string, Port string, BaseURI string) (*WmClient,
 	client.host = Host
 	client.port = Port
 
-	client.baseURI = BaseURI
-	client.httpClient = createHTTPClient(defaultConnTimeout, defaultTransferTimeout)
+	client.baseURI = strings.Trim(BaseURI, "/")
+	client.httpClient.Store(createHTTPClient(defaultConnTimeout, defaultTransferTimeout))
+	client.requestedCaps.Store(&requestedCaps{})
 
 	// Test server connection and save important headers taken using getInfo function
 	data, err := client.GetInfo()
@@ -131,42 +164,73 @@ func Create(Scheme string, Host string, Port string, BaseURI string) (*WmClient,
 	client.VirtualCaps = data.VirtualCaps
 	sort.Strings(client.StaticCaps)
 	sort.Strings(client.VirtualCaps)
-
-	client.userAgentCache = nil
-	client.deviceCache = nil
+	client.buildHeaderIndex()
 
 	client.cacheLastResetTimestamp = time.Now().Unix()
 
 	return client, nil
 }
 
-// SetRequestedStaticCapabilities - set list of standard static capabilities to return
+// buildHeaderIndex prepares the structures used to find the important headers in a lookup without allocations
+func (c *WmClient) buildHeaderIndex() {
+	c.headerIndex = make(map[string]int, 3*len(c.ImportantHeaders))
+	c.canonicalHeaders = make([]string, len(c.ImportantHeaders))
+	uaIndex := -1
+	for i, name := range c.ImportantHeaders {
+		canonical := textproto.CanonicalMIMEHeaderKey(name)
+		c.canonicalHeaders[i] = canonical
+		c.headerIndex[name] = i
+		c.headerIndex[strings.ToLower(name)] = i
+		c.headerIndex[canonical] = i
+		if strings.EqualFold(name, userAgentHeader) {
+			uaIndex = i
+		}
+	}
+	if uaIndex >= 0 {
+		c.uaKeyPrefix = string([]byte{keyFieldTag(uaIndex)})
+	} else {
+		// the server does not list User-Agent as an important header: use a tag that no header can have
+		c.uaKeyPrefix = "\xff"
+	}
+}
+
+// SetRequestedStaticCapabilities - set list of standard static capabilities to return.
+// A nil list resets the selection: the server then returns all capabilities.
+// If the list contains no valid static capability name, the current selection is kept.
 func (c *WmClient) SetRequestedStaticCapabilities(CapsList []string) {
+	c.configMu.Lock()
+	defer c.configMu.Unlock()
+	current := c.loadRequestedCaps()
 
 	if CapsList == nil {
-		c.requestedStaticCaps = nil
+		c.requestedCaps.Store(&requestedCaps{static: nil, virtual: current.virtual})
 		c.clearCache()
 		return
 	}
 
 	var capNames = make([]string, 0, 16)
 	for _, name := range CapsList {
-
 		if c.HasStaticCapability(name) {
 			capNames = append(capNames, name)
 		}
 	}
 
-	if capNames != nil && len(capNames) > 0 {
-		c.requestedStaticCaps = capNames
+	if len(capNames) > 0 {
+		c.requestedCaps.Store(&requestedCaps{static: capNames, virtual: current.virtual})
 		c.clearCache()
 	}
 }
 
-// SetRequestedVirtualCapabilities - set list of virtual capabilities to return
+// SetRequestedVirtualCapabilities - set list of virtual capabilities to return.
+// A nil list resets the selection: the server then returns all capabilities.
+// If the list contains no valid virtual capability name, the current selection is kept.
 func (c *WmClient) SetRequestedVirtualCapabilities(CapsList []string) {
+	c.configMu.Lock()
+	defer c.configMu.Unlock()
+	current := c.loadRequestedCaps()
+
 	if CapsList == nil {
-		c.requestedVirtualCaps = nil
+		c.requestedCaps.Store(&requestedCaps{static: current.static, virtual: nil})
 		c.clearCache()
 		return
 	}
@@ -178,17 +242,21 @@ func (c *WmClient) SetRequestedVirtualCapabilities(CapsList []string) {
 		}
 	}
 
-	if vcapNames != nil && len(vcapNames) > 0 {
-		c.requestedVirtualCaps = vcapNames
+	if len(vcapNames) > 0 {
+		c.requestedCaps.Store(&requestedCaps{static: current.static, virtual: vcapNames})
 		c.clearCache()
 	}
 }
 
-// SetRequestedCapabilities - set the given capability names to the set they belong
+// SetRequestedCapabilities - set the given capability names to the set they belong.
+// It replaces both the static and the virtual selection. Invalid names are ignored: if no name is valid,
+// or the list is nil, the server returns all capabilities.
 func (c *WmClient) SetRequestedCapabilities(CapsList []string) {
+	c.configMu.Lock()
+	defer c.configMu.Unlock()
+
 	if CapsList == nil {
-		c.requestedVirtualCaps = nil
-		c.requestedStaticCaps = nil
+		c.requestedCaps.Store(&requestedCaps{})
 		c.clearCache()
 		return
 	}
@@ -202,32 +270,52 @@ func (c *WmClient) SetRequestedCapabilities(CapsList []string) {
 			vcapNames = append(vcapNames, name)
 		}
 	}
-	c.requestedStaticCaps = capNames
-	c.requestedVirtualCaps = vcapNames
+	c.requestedCaps.Store(&requestedCaps{static: capNames, virtual: vcapNames})
 	c.clearCache()
 }
 
-// SetCacheSize : set UA cache size
+// loadRequestedCaps returns the current requested capabilities snapshot, never nil
+func (c *WmClient) loadRequestedCaps() *requestedCaps {
+	if rc := c.requestedCaps.Load(); rc != nil {
+		return rc
+	}
+	return &requestedCaps{}
+}
+
+// SetCacheSize : set UA cache size. It replaces the current caches with new, empty ones.
 func (c *WmClient) SetCacheSize(uaMaxEntries int) {
-	c.userAgentCache = lru.New(uaMaxEntries)
-	c.deviceCache = lru.New(deviceDefaultCacheSize)
+	c.userAgentCache.Store(newLRUCache(uaMaxEntries))
+	c.deviceCache.Store(newLRUCache(deviceDefaultCacheSize))
+}
+
+// SetCacheType selects how the keys of the headers-based (user-agent) cache are built. The default is CacheTypePlain.
+// An unknown value selects CacheTypePlain. Changing the type clears the headers-based cache.
+func (c *WmClient) SetCacheType(cacheType CacheType) {
+	if cacheType != CacheTypeMD5Hashed {
+		cacheType = CacheTypePlain
+	}
+	if CacheType(c.cacheType.Swap(int32(cacheType))) != cacheType {
+		if uac := c.userAgentCache.Load(); uac != nil {
+			uac.clear()
+		}
+	}
+}
+
+// GetCacheType returns the cache key type selected with SetCacheType. The default is CacheTypePlain.
+func (c *WmClient) GetCacheType() CacheType {
+	return CacheType(c.cacheType.Load())
 }
 
 // clearCache Removes all entries from WM client cache, every cache is cleared using its own mutex, to avoid goroutines to use it while we are clearing it.
 // This method clears all cache data AND resets all cache statistics counters.
 func (c *WmClient) clearCache() {
 
-	c.lruUserAgentCS.Lock()
-	if c.userAgentCache != nil && c.userAgentCache.Len() > 0 {
-		c.userAgentCache.Clear()
+	if uac := c.userAgentCache.Load(); uac != nil {
+		uac.clear()
 	}
-	c.lruUserAgentCS.Unlock()
-
-	c.lruDeviceCS.Lock()
-	if c.deviceCache != nil && c.deviceCache.Len() > 0 {
-		c.deviceCache.Clear()
+	if dc := c.deviceCache.Load(); dc != nil {
+		dc.clear()
 	}
-	c.lruDeviceCS.Unlock()
 
 	c.mkMdMutex.Lock()
 	c.mkModels = nil
@@ -257,18 +345,12 @@ func (c *WmClient) GetActualCacheSizes() (int, int) {
 	var dSize int
 	var uaSize int
 
-	// Lock the caches with their own mutex, so that other goroutines cannot clear it while another is reading its size
-	c.lruDeviceCS.Lock()
-	if c.deviceCache != nil {
-		dSize = c.deviceCache.Len()
+	if dc := c.deviceCache.Load(); dc != nil {
+		dSize = dc.len()
 	}
-	c.lruDeviceCS.Unlock()
-
-	c.lruUserAgentCS.Lock()
-	if c.userAgentCache != nil {
-		uaSize = c.userAgentCache.Len()
+	if uac := c.userAgentCache.Load(); uac != nil {
+		uaSize = uac.len()
 	}
-	c.lruUserAgentCS.Unlock()
 
 	return dSize, uaSize
 }
@@ -287,7 +369,6 @@ func (c *WmClient) GetCacheStats() (*JSONStatsData, error) {
 
 // ResetCacheStats resets all cache statistics counters to zero and updates the last reset timestamp.
 // This method only resets the statistics counters (hits/misses), it does NOT clear the cache data itself.
-// Use clearCache() if you need to clear both cache data and statistics.
 func (c *WmClient) ResetCacheStats() {
 	atomic.StoreUint64(&c.cacheHitUser, 0)
 	atomic.StoreUint64(&c.cacheMissUser, 0)
@@ -318,207 +399,149 @@ func sliceHasValue(slist []string, value string) bool {
 	return index < len(slist) && value == slist[index]
 }
 
-// LookupRequest - detects a device and returns its data in JSON format
+// maximum number of important headers whose values are kept on the stack during a lookup
+const inlineHeaders = 32
+
+// LookupRequest - detects a device and returns its data in JSON format.
+// The returned data can be shared with the client cache and other callers: do not modify it.
 func (c *WmClient) LookupRequest(request http.Request) (*JSONDeviceData, error) {
+	if c.closed.Load() {
+		return nil, ErrClientClosed
+	}
 
-	jrequest := Request{LookupHeaders: make(map[string]string)}
-
-	// copy headers
-	for i := 0; i < len(c.ImportantHeaders); i++ {
-		name := c.ImportantHeaders[i]
-		h := request.Header.Get(name)
-		if h != "" {
-			jrequest.LookupHeaders[name] = h
+	var buf [inlineHeaders]string
+	vals := c.headerValueSlice(buf[:])
+	for i, name := range c.canonicalHeaders {
+		// same result as request.Header.Get, without canonicalizing the name on every call
+		if v := request.Header[name]; len(v) > 0 {
+			vals[i] = v[0]
 		}
 	}
 
-	// Do a cache lookup
-	if c.userAgentCache != nil {
-
-		c.lruUserAgentCS.Lock()
-		value, ok := c.userAgentCache.Get(c.getUserAgentCacheKey(jrequest.LookupHeaders))
-		c.lruUserAgentCS.Unlock()
-
-		if ok {
-			// Increment cache hit counter: data was found in cache, no server request needed
-			atomic.AddUint64(&c.cacheHitUser, 1)
-			jdd := value.(*JSONDeviceData)
-			return jdd, nil
-		}
-	}
-
-	jrequest.RequestedCaps = c.requestedStaticCaps
-	jrequest.RequestedVCaps = c.requestedVirtualCaps
-
-	deviceData, err := c.internalLookup(jrequest, "/v2/lookuprequest/json")
-
-	if err == nil {
-		// check if server WURFL.xml has been updated and, if so, clear caches
-		c.clearCachesIfNeeded(deviceData.Ltime)
-
-		// lock and add element to cache
-		if c.userAgentCache != nil {
-			// Increment cache miss counter: data was not found in cache and had to be fetched from server
-			atomic.AddUint64(&c.cacheMissUser, 1)
-
-			c.lruUserAgentCS.Lock()
-			c.userAgentCache.Add(c.getUserAgentCacheKey(jrequest.LookupHeaders), deviceData)
-			c.lruUserAgentCS.Unlock()
-		}
-	}
-
-	return deviceData, err
+	return c.lookupHeaderValues(vals)
 }
 
-// LookupHeaders - detects a device and returns its data in JSON format
+// LookupHeaders - detects a device and returns its data in JSON format. Header names are case insensitive.
+// The returned data can be shared with the client cache and other callers: do not modify it.
 func (c *WmClient) LookupHeaders(headers map[string]string) (*JSONDeviceData, error) {
+	if c.closed.Load() {
+		return nil, ErrClientClosed
+	}
+
+	var buf [inlineHeaders]string
+	vals := c.headerValueSlice(buf[:])
+	for name, value := range headers {
+		if value == "" {
+			continue
+		}
+		i, ok := c.headerIndex[name]
+		if !ok {
+			// names in an unusual case, for example "UsEr-AgEnT"
+			if i, ok = c.headerIndex[strings.ToLower(name)]; !ok {
+				continue
+			}
+		}
+		vals[i] = value
+	}
+
+	return c.lookupHeaderValues(vals)
+}
+
+// headerValueSlice returns a slice of len(ImportantHeaders) empty strings, using buf when it is large enough
+func (c *WmClient) headerValueSlice(buf []string) []string {
+	if len(c.ImportantHeaders) <= len(buf) {
+		return buf[:len(c.ImportantHeaders)]
+	}
+	return make([]string, len(c.ImportantHeaders))
+}
+
+// lookupHeaderValues performs a cached lookup of the given important header values (same order as ImportantHeaders)
+func (c *WmClient) lookupHeaderValues(vals []string) (*JSONDeviceData, error) {
+	cache := c.userAgentCache.Load()
+	var key string
+	if cache != nil {
+		key = c.cacheKeyFromValues(vals)
+		if jdd, ok := cache.get(key); ok {
+			atomic.AddUint64(&c.cacheHitUser, 1)
+			return jdd, nil
+		}
+	}
 
 	jrequest := Request{LookupHeaders: make(map[string]string)}
-
-	// first: make all headers lowercase
-	var lowerKeyMap = make(map[string]string)
-	for k, v := range headers {
-		lowerKeyMap[strings.ToLower(k)] = v
-	}
-
-	// copy headers
-	for i := 0; i < len(c.ImportantHeaders); i++ {
-		name := c.ImportantHeaders[i]
-		h := lowerKeyMap[strings.ToLower(name)]
-		if h != "" {
-			jrequest.LookupHeaders[name] = h
+	for i, v := range vals {
+		if v != "" {
+			jrequest.LookupHeaders[c.ImportantHeaders[i]] = v
 		}
 	}
-
-	// Do a cache lookup
-	if c.userAgentCache != nil {
-
-		cacheKey := c.getUserAgentCacheKey(jrequest.LookupHeaders)
-
-		c.lruUserAgentCS.Lock()
-		value, ok := c.userAgentCache.Get(cacheKey)
-		c.lruUserAgentCS.Unlock()
-
-		if ok {
-			atomic.AddUint64(&c.cacheHitUser, 1)
-			jdd := value.(*JSONDeviceData)
-			return jdd, nil
-		}
-	}
-
-	jrequest.RequestedCaps = c.requestedStaticCaps
-	jrequest.RequestedVCaps = c.requestedVirtualCaps
-
-	deviceData, err := c.internalLookup(jrequest, "/v2/lookuprequest/json")
-
-	if err == nil {
-		// check if server WURFL.xml has been updated and, if so, clear caches
-		c.clearCachesIfNeeded(deviceData.Ltime)
-
-		// lock and add element
-		if c.userAgentCache != nil {
-			// Cache miss
-			atomic.AddUint64(&c.cacheMissUser, 1)
-
-			cacheKey := c.getUserAgentCacheKey(jrequest.LookupHeaders)
-			c.lruUserAgentCS.Lock()
-			c.userAgentCache.Add(cacheKey, deviceData)
-			c.lruUserAgentCS.Unlock()
-		}
-	}
-
-	return deviceData, err
+	return c.lookupAndCache(cache, key, &c.cacheMissUser, jrequest, "/v2/lookuprequest/json")
 }
 
-// LookupUserAgent - Searches WURFL device data using the given user-agent for detection
+// LookupUserAgent - Searches WURFL device data using the given user-agent for detection.
+// The returned data can be shared with the client cache and other callers: do not modify it.
 func (c *WmClient) LookupUserAgent(userAgent string) (*JSONDeviceData, error) {
+	if c.closed.Load() {
+		return nil, ErrClientClosed
+	}
 
-	// First: cache lookup
-	headers := map[string]string{userAgentHeader: userAgent}
-
-	if c.userAgentCache != nil {
-
-		c.lruUserAgentCS.Lock()
-		value, ok := c.userAgentCache.Get(c.getUserAgentCacheKey(headers))
-		c.lruUserAgentCS.Unlock()
-
-		if ok {
+	cache := c.userAgentCache.Load()
+	var key string
+	if cache != nil {
+		key = c.cacheKeyFromUserAgent(userAgent)
+		if jdd, ok := cache.get(key); ok {
 			atomic.AddUint64(&c.cacheHitUser, 1)
-			jdd := value.(*JSONDeviceData)
 			return jdd, nil
 		}
 	}
 
-	var jsonRequest = Request{LookupHeaders: make(map[string]string)}
-
-	// Add user-agent to the Request object
-	jsonRequest.LookupHeaders[userAgentHeader] = userAgent
-	jsonRequest.RequestedCaps = c.requestedStaticCaps
-	jsonRequest.RequestedVCaps = c.requestedVirtualCaps
-
-	deviceData, err := c.internalLookup(jsonRequest, "/v2/lookupuseragent/json")
-	if err == nil {
-		// check if server WURFL.xml has been updated and, if so, clear caches
-		c.clearCachesIfNeeded(deviceData.Ltime)
-
-		// we need to lock when writing since cache is not thread safe
-		if c.userAgentCache != nil {
-			// Cache miss
-			atomic.AddUint64(&c.cacheMissUser, 1)
-
-			c.lruUserAgentCS.Lock()
-			c.userAgentCache.Add(c.getUserAgentCacheKey(headers), deviceData)
-			c.lruUserAgentCS.Unlock()
-		}
-	}
-
-	return deviceData, err
+	jsonRequest := Request{LookupHeaders: map[string]string{userAgentHeader: userAgent}}
+	return c.lookupAndCache(cache, key, &c.cacheMissUser, jsonRequest, "/v2/lookupuseragent/json")
 }
 
-// LookupDeviceID - Searches WURFL device data using its wurfl_id value
+// LookupDeviceID - Searches WURFL device data using its wurfl_id value.
+// The returned data can be shared with the client cache and other callers: do not modify it.
 func (c *WmClient) LookupDeviceID(deviceID string) (*JSONDeviceData, error) {
+	if c.closed.Load() {
+		return nil, ErrClientClosed
+	}
 
-	// First: cache lookup
-	if c.deviceCache != nil {
-		c.lruDeviceCS.Lock()
-		value, ok := c.deviceCache.Get(deviceID)
-		c.lruDeviceCS.Unlock()
-
-		if ok {
+	cache := c.deviceCache.Load()
+	if cache != nil {
+		if jdd, ok := cache.get(deviceID); ok {
 			atomic.AddUint64(&c.cacheHitDevice, 1)
-			jdd := value.(*JSONDeviceData)
 			return jdd, nil
 		}
 	}
 
-	var jsonRequest = Request{}
-	jsonRequest.WurflID = deviceID
-	jsonRequest.RequestedCaps = c.requestedStaticCaps
-	jsonRequest.RequestedVCaps = c.requestedVirtualCaps
+	jsonRequest := Request{WurflID: deviceID}
+	return c.lookupAndCache(cache, deviceID, &c.cacheMissDevice, jsonRequest, "/v2/lookupdeviceid/json")
+}
 
-	deviceData, err := c.internalLookup(jsonRequest, "/v2/lookupdeviceid/json")
+// lookupAndCache sends the lookup request to the server and, on success, adds the result to the given cache (if not nil)
+func (c *WmClient) lookupAndCache(cache *lruCache, key string, missCounter *uint64, request Request, path string) (*JSONDeviceData, error) {
+	rc := c.loadRequestedCaps()
+	request.RequestedCaps = rc.static
+	request.RequestedVCaps = rc.virtual
+
+	deviceData, err := c.internalLookup(request, path)
 	if err == nil {
-
 		// check if server WURFL.xml has been updated and, if so, clear caches
 		c.clearCachesIfNeeded(deviceData.Ltime)
 
-		if c.deviceCache != nil {
-			// Cache miss
-			atomic.AddUint64(&c.cacheMissDevice, 1)
-
-			// we need to lock when writing since cache is not thread safe
-			c.lruDeviceCS.Lock()
-			c.deviceCache.Add(deviceID, deviceData)
-			c.lruDeviceCS.Unlock()
+		if cache != nil {
+			// data was not found in cache and had to be fetched from server
+			atomic.AddUint64(missCounter, 1)
+			cache.add(key, deviceData)
 		}
 	}
-
 	return deviceData, err
-
 }
 
 // GetInfo - Returns information about the running WM server and API
 func (c *WmClient) GetInfo() (*JSONInfoData, error) {
+	if c.closed.Load() {
+		return nil, ErrClientClosed
+	}
+
 	var info = JSONInfoData{}
 
 	var body, berr = c.internalGet("/v2/getinfo/json")
@@ -542,14 +565,18 @@ func (c *WmClient) GetInfo() (*JSONInfoData, error) {
 	return &info, nil
 }
 
-// DestroyConnection - Disposes resources used in connection to server and clears cache and other shared data structures
+// DestroyConnection - Disposes resources used in connection to server and clears cache and other shared data structures.
+// After this call, the methods of the client that contact the server return ErrClientClosed.
 func (c *WmClient) DestroyConnection() {
 	if c != nil {
-
+		c.closed.Store(true)
 		c.clearCache()
+		c.mkMdMutex.Lock()
 		c.mkModels = nil
-		c.httpClient = nil
-		c = nil
+		c.mkMdMutex.Unlock()
+		if hc := c.httpClient.Load(); hc != nil {
+			hc.CloseIdleConnections()
+		}
 	}
 }
 
@@ -566,6 +593,18 @@ func (c *WmClient) createURL(path string) string {
 	return url + path
 }
 
+// checkStatus returns an error if the HTTP status of a server response is not 2xx
+func checkStatus(res *http.Response, body []byte, endpoint string) error {
+	if res.StatusCode >= 200 && res.StatusCode <= 299 {
+		return nil
+	}
+	snippet := strings.TrimSpace(string(body))
+	if len(snippet) > maxErrorBodySnippet {
+		snippet = snippet[:maxErrorBodySnippet] + "..."
+	}
+	return fmt.Errorf("WM server returned HTTP status %d for %s: %s", res.StatusCode, endpoint, snippet)
+}
+
 // Performs a GET request and returns the response body as a byte array JSON that can be unmarshalled
 func (c *WmClient) internalGet(endpoint string) ([]byte, error) {
 	url := c.createURL(endpoint)
@@ -573,7 +612,7 @@ func (c *WmClient) internalGet(endpoint string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	res, reserr := c.httpClient.Do(request)
+	res, reserr := c.httpClient.Load().Do(request)
 	if reserr != nil {
 		return nil, reserr
 	}
@@ -583,6 +622,10 @@ func (c *WmClient) internalGet(endpoint string) ([]byte, error) {
 	var body, berr = ioutil.ReadAll(res.Body)
 	if berr != nil {
 		return nil, berr
+	}
+
+	if serr := checkStatus(res, body, endpoint); serr != nil {
+		return nil, serr
 	}
 
 	return body, nil
@@ -604,7 +647,7 @@ func (c *WmClient) internalLookup(request Request, path string) (*JSONDeviceData
 
 	httpreq.Header.Set("User-Agent", getWmClientUserAgent(httpreq.UserAgent()))
 
-	res, err := c.httpClient.Do(httpreq)
+	res, err := c.httpClient.Load().Do(httpreq)
 	if err != nil {
 		return nil, err
 	}
@@ -614,6 +657,10 @@ func (c *WmClient) internalLookup(request Request, path string) (*JSONDeviceData
 	var resbody, berr = ioutil.ReadAll(res.Body)
 	if berr != nil {
 		return nil, berr
+	}
+
+	if serr := checkStatus(res, resbody, path); serr != nil {
+		return nil, serr
 	}
 
 	var umerr = json.Unmarshal(resbody, &deviceData)
@@ -635,17 +682,60 @@ func getWmClientUserAgent(userAgent string) string {
 	return userAgent + "go-wmclient-api-" + GetAPIVersion()
 }
 
-func (c *WmClient) getUserAgentCacheKey(headers map[string]string) string {
-	key := ""
-	// Using important headers array preserves header name order
-	for _, hname := range c.ImportantHeaders {
-		key += headers[hname]
+// keyFieldTag returns the byte that marks the field of the header with the given index in a cache key
+func keyFieldTag(index int) byte {
+	if index >= 0xfe {
+		return 0xfe
 	}
+	return byte(index + 1)
+}
 
-	md5Sum := md5.Sum([]byte(key))
-	hash := hex.EncodeToString(md5Sum[:])
+// getUserAgentCacheKey returns the cache key of the given headers. Header names must be spelled as in ImportantHeaders.
+func (c *WmClient) getUserAgentCacheKey(headers map[string]string) string {
+	vals := make([]string, len(c.ImportantHeaders))
+	for i, name := range c.ImportantHeaders {
+		vals[i] = headers[name]
+	}
+	return c.cacheKeyFromValues(vals)
+}
 
-	return hash
+// cacheKeyFromValues builds the cache key from the important header values (same order as ImportantHeaders).
+// Each non-empty value is stored as: one tag byte (header index + 1), the value, one 0 byte.
+// The tags and separators make the key unambiguous: "ab"+"c" and "a"+"bc" give different keys.
+func (c *WmClient) cacheKeyFromValues(vals []string) string {
+	size := 0
+	for _, v := range vals {
+		if v != "" {
+			size += len(v) + 2
+		}
+	}
+	var b strings.Builder
+	b.Grow(size)
+	for i, v := range vals {
+		if v != "" {
+			b.WriteByte(keyFieldTag(i))
+			b.WriteString(v)
+			b.WriteByte(0)
+		}
+	}
+	return c.finalizeKey(b.String())
+}
+
+// cacheKeyFromUserAgent returns the same key as cacheKeyFromValues for a lookup with only the User-Agent header
+func (c *WmClient) cacheKeyFromUserAgent(userAgent string) string {
+	if userAgent == "" {
+		return c.finalizeKey("")
+	}
+	return c.finalizeKey(c.uaKeyPrefix + userAgent + "\x00")
+}
+
+// finalizeKey applies the configured cache type to a plain key
+func (c *WmClient) finalizeKey(plain string) string {
+	if CacheType(c.cacheType.Load()) == CacheTypeMD5Hashed {
+		md5Sum := md5.Sum([]byte(plain))
+		return hex.EncodeToString(md5Sum[:])
+	}
+	return plain
 }
 
 func checkData(data *JSONInfoData) bool {
@@ -655,77 +745,76 @@ func checkData(data *JSONInfoData) bool {
 }
 
 // SetHTTPTimeout sets the connection and transfer timeouts for this client in seconds.
-// This function should be called before performing any connection to WM server
+// A value <= 0 selects the default (10 s for the connection, 60 s for the transfer).
+// It is safe to call it while other goroutines use the client: requests already started keep the previous timeouts.
 func (c *WmClient) SetHTTPTimeout(connection int, transfer int) {
-	if connection <= 0 {
-		c.connTimeout = defaultConnTimeout
-	} else {
-		c.connTimeout = time.Duration(time.Duration(connection) * time.Second)
+	connTimeout := defaultConnTimeout
+	if connection > 0 {
+		connTimeout = time.Duration(connection) * time.Second
 	}
 
-	if transfer <= 0 {
-		c.transferTimeout = defaultTransferTimeout
-	} else {
-		c.transferTimeout = time.Duration(time.Duration(transfer) * time.Second)
+	transferTimeout := defaultTransferTimeout
+	if transfer > 0 {
+		transferTimeout = time.Duration(transfer) * time.Second
 	}
 
-	c.httpClient = createHTTPClient(c.connTimeout, c.transferTimeout)
-
+	old := c.httpClient.Swap(createHTTPClient(connTimeout, transferTimeout))
+	if old != nil {
+		old.CloseIdleConnections()
+	}
 }
 
 // GetAllOSes returns a slice of all devices device_os capabilities in WM server
 func (c *WmClient) GetAllOSes() ([]string, error) {
-
-	err := c.loadDeviceOsesData()
-
-	if err != nil && len(c.deviceOses) > 0 {
+	if err := c.loadDeviceOsesData(); err != nil {
 		return nil, err
 	}
 
 	c.deviceOsesMutex.Lock()
-	retVal := c.deviceOses // it's not possible to return into mutex
+	retVal := append([]string(nil), c.deviceOses...)
 	c.deviceOsesMutex.Unlock()
 	return retVal, nil
 }
 
 // GetAllVersionsForOS returns a slice of an aggregate containing device_os_version for the given os_name
 func (c *WmClient) GetAllVersionsForOS(osName string) ([]string, error) {
-
-	err := c.loadDeviceOsesData()
-
-	if err != nil && len(c.deviceOses) > 0 {
+	if err := c.loadDeviceOsesData(); err != nil {
 		return nil, err
 	}
 
 	c.deviceOsesMutex.Lock()
 	if val, ok := c.deviceOsVerMap[osName]; ok {
-		c.deviceOsesMutex.Unlock()
 		// Now, remove all empty version fields
-		osval := make([]string, 0)
+		osval := make([]string, 0, len(val))
 		for _, v := range val {
 			if v != "" {
 				osval = append(osval, v)
 			}
 		}
+		c.deviceOsesMutex.Unlock()
 		return osval, nil
 	}
 	c.deviceOsesMutex.Unlock() // unlock here is if block is not traversed
 
-	return nil, errors.New(fmt.Sprintf("Error getting data from WM server: %s does not exist", osName))
+	return nil, fmt.Errorf("Error getting data from WM server: %s does not exist", osName)
 }
 
 func (c *WmClient) loadDeviceOsesData() error {
+	if c.closed.Load() {
+		return ErrClientClosed
+	}
+
 	// We lock the shared makeModel cache
 	c.deviceOsesMutex.Lock()
-	if c.deviceOses != nil && len(c.deviceOses) > 0 {
-		defer c.deviceOsesMutex.Unlock()
+	if len(c.deviceOses) > 0 {
+		c.deviceOsesMutex.Unlock()
 		return nil
 	}
 
 	// if makeModel cache is empty unlock it
 	c.deviceOsesMutex.Unlock()
 
-	osVersionModels := make([]JSONDeviceOsVersions, 1000)
+	var osVersionModels []JSONDeviceOsVersions
 	var body, berr = c.internalGet("/v2/alldeviceosversions/json")
 	if berr != nil {
 		return berr
@@ -735,7 +824,7 @@ func (c *WmClient) loadDeviceOsesData() error {
 	if merror != nil {
 		return merror
 	}
-	var ovMap = make(map[string][]string, 0)
+	var ovMap = make(map[string][]string)
 	var ov = make([]string, 0)
 
 	for _, ovModel := range osVersionModels {
@@ -756,46 +845,49 @@ func (c *WmClient) loadDeviceOsesData() error {
 
 // GetAllDeviceMakes returns a slice of all devices brand_name capabilities in WM server
 func (c *WmClient) GetAllDeviceMakes() ([]string, error) {
-
-	err := c.loadDeviceMakesData()
-
-	if err != nil && len(c.deviceMakes) > 0 {
+	if err := c.loadDeviceMakesData(); err != nil {
 		return nil, err
 	}
 
-	return c.deviceMakes, nil
+	c.deviceMakesMutex.Lock()
+	retVal := append([]string(nil), c.deviceMakes...)
+	c.deviceMakesMutex.Unlock()
+	return retVal, nil
 }
 
 // GetAllDevicesForMake returns a slice of an aggregate containing model_names and marketing_names for the given brand_name
 func (c *WmClient) GetAllDevicesForMake(brandName string) ([]JSONModelMktName, error) {
-
-	err := c.loadDeviceMakesData()
-
-	if err != nil && len(c.deviceMakes) > 0 {
+	if err := c.loadDeviceMakesData(); err != nil {
 		return nil, err
 	}
+
 	c.deviceMakesMutex.Lock()
 	if val, ok := c.deviceMakesMap[brandName]; ok {
+		retVal := append([]JSONModelMktName(nil), val...)
 		c.deviceMakesMutex.Unlock()
-		return val, nil
+		return retVal, nil
 	}
 	c.deviceMakesMutex.Unlock()
 
-	return nil, errors.New(fmt.Sprintf("Error getting data from WM server: %s does not exist", brandName))
+	return nil, fmt.Errorf("Error getting data from WM server: %s does not exist", brandName)
 }
 
 func (c *WmClient) loadDeviceMakesData() error {
+	if c.closed.Load() {
+		return ErrClientClosed
+	}
+
 	// We lock the shared makeModel cache
 	c.deviceMakesMutex.Lock()
-	if c.deviceMakes != nil && len(c.deviceMakes) > 0 {
-		defer c.deviceMakesMutex.Unlock()
+	if len(c.deviceMakes) > 0 {
+		c.deviceMakesMutex.Unlock()
 		return nil
 	}
 
 	// if makeModel cache is empty unlock it
 	c.deviceMakesMutex.Unlock()
 
-	mkModels := make([]JSONMakeModel, 1000)
+	var mkModels []JSONMakeModel
 	var body, berr = c.internalGet("/v2/alldevices/json")
 	if berr != nil {
 		return berr
@@ -806,7 +898,7 @@ func (c *WmClient) loadDeviceMakesData() error {
 		return merror
 	}
 
-	var dmMap = make(map[string][]JSONModelMktName, 0)
+	var dmMap = make(map[string][]JSONModelMktName)
 	var dm = make([]string, 0)
 
 	for _, mkModel := range mkModels {
@@ -825,9 +917,18 @@ func (c *WmClient) loadDeviceMakesData() error {
 
 // If given ltime is different from client internal one, all caches are cleared and client last load time is updated
 func (c *WmClient) clearCachesIfNeeded(ltime string) {
+	if len(ltime) == 0 {
+		return
+	}
 
-	if len(ltime) > 0 && c.clientLtime != ltime {
+	c.ltimeMutex.Lock()
+	changed := c.clientLtime != ltime
+	if changed {
 		c.clientLtime = ltime
+	}
+	c.ltimeMutex.Unlock()
+
+	if changed {
 		c.clearCache()
 	}
 }
