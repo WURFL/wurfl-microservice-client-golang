@@ -17,12 +17,13 @@ package wmclient
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net"
 	"net/http"
 	"net/textproto"
@@ -87,16 +88,24 @@ type WmClient struct {
 
 	mkMdMutex        sync.Mutex // protects the data shared data structure below
 	mkModels         []JSONMakeModel
+	makesLoadMutex   sync.Mutex // held during the download of the makes list, so that only one download runs
 	deviceMakesMutex sync.Mutex // protects the data shared data structure below
 	deviceMakes      []string
 	deviceMakesMap   map[string][]JSONModelMktName
 
+	osesLoadMutex   sync.Mutex // held during the download of the OS list, so that only one download runs
 	deviceOsesMutex sync.Mutex // protects the data shared data structure below
 	deviceOses      []string
 	deviceOsVerMap  map[string][]string
 
-	ltimeMutex  sync.Mutex // protects clientLtime
-	clientLtime string
+	// Reload detection. clearMu is held for writing while the caches are cleared, and for reading while
+	// a lookup result or a list is stored; cacheGen is incremented by each clear. A result is stored only if
+	// no clear happened since its request started, so data of an old load cannot enter the caches after a clear.
+	clearMu      sync.RWMutex
+	cacheGen     atomic.Uint64
+	ltimeMutex   sync.Mutex // protects clientLtime and clientLtimeT
+	clientLtime  string
+	clientLtimeT time.Time // clientLtime parsed with the time.ANSIC layout; zero if it does not parse
 
 	// Cache statistics using atomic counters for thread-safe access
 	cacheHitUser            uint64 // user-agent cache hits
@@ -118,14 +127,16 @@ func GetAPIVersion() string {
 }
 
 // creates a new http.Client with the specified timeouts
+// createHTTPClient returns an HTTP client with the given connection and transfer timeouts.
+// The transfer timeout limits the whole request, including the wait for the response headers.
 func createHTTPClient(connTimeout time.Duration, transferTimeout time.Duration) *http.Client {
 	var netTransport = &http.Transport{
-		Dial: (&net.Dialer{
+		DialContext: (&net.Dialer{
 			Timeout: connTimeout,
-		}).Dial,
+		}).DialContext,
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   100,
-		ResponseHeaderTimeout: 10 * time.Second,
+		ResponseHeaderTimeout: transferTimeout,
 	}
 
 	cl := &http.Client{
@@ -308,7 +319,11 @@ func (c *WmClient) GetCacheType() CacheType {
 
 // clearCache Removes all entries from WM client cache, every cache is cleared using its own mutex, to avoid goroutines to use it while we are clearing it.
 // This method clears all cache data AND resets all cache statistics counters.
-func (c *WmClient) clearCache() {
+// It returns the new cache generation.
+func (c *WmClient) clearCache() uint64 {
+	c.clearMu.Lock()
+	defer c.clearMu.Unlock()
+	gen := c.cacheGen.Add(1)
 
 	if uac := c.userAgentCache.Load(); uac != nil {
 		uac.clear()
@@ -337,6 +352,7 @@ func (c *WmClient) clearCache() {
 	atomic.StoreUint64(&c.cacheHitDevice, 0)
 	atomic.StoreUint64(&c.cacheMissDevice, 0)
 	atomic.StoreInt64(&c.cacheLastResetTimestamp, time.Now().Unix())
+	return gen
 }
 
 // GetActualCacheSizes return the values of cache size. The first value being the device-id based cache, the second value being
@@ -356,7 +372,9 @@ func (c *WmClient) GetActualCacheSizes() (int, int) {
 }
 
 // GetCacheStats returns cache hit/miss statistics for both user-agent and device ID caches.
-// Returns a JSONStatsData struct containing all cache statistics and client information
+// Only lookups made while the cache is enabled (SetCacheSize) are counted, and a miss is counted only when
+// the request to the WM server succeeds. The counters are reset by ResetCacheStats and each time the caches are
+// cleared (SetRequested*Capabilities methods, server data reload). The returned error is always nil.
 func (c *WmClient) GetCacheStats() (*JSONStatsData, error) {
 	return &JSONStatsData{
 		UserAgentCacheHits:   atomic.LoadUint64(&c.cacheHitUser),
@@ -405,6 +423,12 @@ const inlineHeaders = 32
 // LookupRequest - detects a device and returns its data in JSON format.
 // The returned data can be shared with the client cache and other callers: do not modify it.
 func (c *WmClient) LookupRequest(request http.Request) (*JSONDeviceData, error) {
+	return c.LookupRequestCtx(context.Background(), request)
+}
+
+// LookupRequestCtx is LookupRequest with a context. The context limits and can cancel the request to the WM server;
+// it is not used on a cache hit.
+func (c *WmClient) LookupRequestCtx(ctx context.Context, request http.Request) (*JSONDeviceData, error) {
 	if c.closed.Load() {
 		return nil, ErrClientClosed
 	}
@@ -418,12 +442,18 @@ func (c *WmClient) LookupRequest(request http.Request) (*JSONDeviceData, error) 
 		}
 	}
 
-	return c.lookupHeaderValues(vals)
+	return c.lookupHeaderValues(ctx, vals)
 }
 
 // LookupHeaders - detects a device and returns its data in JSON format. Header names are case insensitive.
 // The returned data can be shared with the client cache and other callers: do not modify it.
 func (c *WmClient) LookupHeaders(headers map[string]string) (*JSONDeviceData, error) {
+	return c.LookupHeadersCtx(context.Background(), headers)
+}
+
+// LookupHeadersCtx is LookupHeaders with a context. The context limits and can cancel the request to the WM server;
+// it is not used on a cache hit.
+func (c *WmClient) LookupHeadersCtx(ctx context.Context, headers map[string]string) (*JSONDeviceData, error) {
 	if c.closed.Load() {
 		return nil, ErrClientClosed
 	}
@@ -444,7 +474,7 @@ func (c *WmClient) LookupHeaders(headers map[string]string) (*JSONDeviceData, er
 		vals[i] = value
 	}
 
-	return c.lookupHeaderValues(vals)
+	return c.lookupHeaderValues(ctx, vals)
 }
 
 // headerValueSlice returns a slice of len(ImportantHeaders) empty strings, using buf when it is large enough
@@ -456,7 +486,7 @@ func (c *WmClient) headerValueSlice(buf []string) []string {
 }
 
 // lookupHeaderValues performs a cached lookup of the given important header values (same order as ImportantHeaders)
-func (c *WmClient) lookupHeaderValues(vals []string) (*JSONDeviceData, error) {
+func (c *WmClient) lookupHeaderValues(ctx context.Context, vals []string) (*JSONDeviceData, error) {
 	cache := c.userAgentCache.Load()
 	var key string
 	if cache != nil {
@@ -473,12 +503,18 @@ func (c *WmClient) lookupHeaderValues(vals []string) (*JSONDeviceData, error) {
 			jrequest.LookupHeaders[c.ImportantHeaders[i]] = v
 		}
 	}
-	return c.lookupAndCache(cache, key, &c.cacheMissUser, jrequest, "/v2/lookuprequest/json")
+	return c.lookupAndCache(ctx, cache, key, &c.cacheMissUser, jrequest, "/v2/lookuprequest/json")
 }
 
 // LookupUserAgent - Searches WURFL device data using the given user-agent for detection.
 // The returned data can be shared with the client cache and other callers: do not modify it.
 func (c *WmClient) LookupUserAgent(userAgent string) (*JSONDeviceData, error) {
+	return c.LookupUserAgentCtx(context.Background(), userAgent)
+}
+
+// LookupUserAgentCtx is LookupUserAgent with a context. The context limits and can cancel the request to the WM server;
+// it is not used on a cache hit.
+func (c *WmClient) LookupUserAgentCtx(ctx context.Context, userAgent string) (*JSONDeviceData, error) {
 	if c.closed.Load() {
 		return nil, ErrClientClosed
 	}
@@ -494,12 +530,18 @@ func (c *WmClient) LookupUserAgent(userAgent string) (*JSONDeviceData, error) {
 	}
 
 	jsonRequest := Request{LookupHeaders: map[string]string{userAgentHeader: userAgent}}
-	return c.lookupAndCache(cache, key, &c.cacheMissUser, jsonRequest, "/v2/lookupuseragent/json")
+	return c.lookupAndCache(ctx, cache, key, &c.cacheMissUser, jsonRequest, "/v2/lookupuseragent/json")
 }
 
 // LookupDeviceID - Searches WURFL device data using its wurfl_id value.
 // The returned data can be shared with the client cache and other callers: do not modify it.
 func (c *WmClient) LookupDeviceID(deviceID string) (*JSONDeviceData, error) {
+	return c.LookupDeviceIDCtx(context.Background(), deviceID)
+}
+
+// LookupDeviceIDCtx is LookupDeviceID with a context. The context limits and can cancel the request to the WM server;
+// it is not used on a cache hit.
+func (c *WmClient) LookupDeviceIDCtx(ctx context.Context, deviceID string) (*JSONDeviceData, error) {
 	if c.closed.Load() {
 		return nil, ErrClientClosed
 	}
@@ -513,24 +555,41 @@ func (c *WmClient) LookupDeviceID(deviceID string) (*JSONDeviceData, error) {
 	}
 
 	jsonRequest := Request{WurflID: deviceID}
-	return c.lookupAndCache(cache, deviceID, &c.cacheMissDevice, jsonRequest, "/v2/lookupdeviceid/json")
+	return c.lookupAndCache(ctx, cache, deviceID, &c.cacheMissDevice, jsonRequest, "/v2/lookupdeviceid/json")
 }
 
+// testHookBeforeCacheAdd is called by lookupAndCache after the reload check and before the cache add.
+// It is nil in production. Tests use it to make a reload happen at that moment.
+var testHookBeforeCacheAdd func()
+
 // lookupAndCache sends the lookup request to the server and, on success, adds the result to the given cache (if not nil)
-func (c *WmClient) lookupAndCache(cache *lruCache, key string, missCounter *uint64, request Request, path string) (*JSONDeviceData, error) {
+// The result is not cached if the caches were cleared while the request was in progress (server reload or
+// configuration change), because it can belong to the old state. A result whose own ltime caused the clear
+// belongs to the new state and is cached.
+func (c *WmClient) lookupAndCache(ctx context.Context, cache *lruCache, key string, missCounter *uint64, request Request, path string) (*JSONDeviceData, error) {
+	gen := c.cacheGen.Load()
 	rc := c.loadRequestedCaps()
 	request.RequestedCaps = rc.static
 	request.RequestedVCaps = rc.virtual
 
-	deviceData, err := c.internalLookup(request, path)
+	deviceData, err := c.internalLookup(ctx, request, path)
 	if err == nil {
 		// check if server WURFL.xml has been updated and, if so, clear caches
-		c.clearCachesIfNeeded(deviceData.Ltime)
+		if newGen, cleared := c.clearCachesIfNeeded(deviceData.Ltime); cleared {
+			gen = newGen
+		}
 
+		if testHookBeforeCacheAdd != nil {
+			testHookBeforeCacheAdd()
+		}
 		if cache != nil {
 			// data was not found in cache and had to be fetched from server
 			atomic.AddUint64(missCounter, 1)
-			cache.add(key, deviceData)
+			c.clearMu.RLock()
+			if c.cacheGen.Load() == gen {
+				cache.add(key, deviceData)
+			}
+			c.clearMu.RUnlock()
 		}
 	}
 	return deviceData, err
@@ -612,6 +671,7 @@ func (c *WmClient) internalGet(endpoint string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	request.Header.Set(userAgentHeader, getWmClientUserAgent(""))
 	res, reserr := c.httpClient.Load().Do(request)
 	if reserr != nil {
 		return nil, reserr
@@ -619,7 +679,7 @@ func (c *WmClient) internalGet(endpoint string) ([]byte, error) {
 
 	defer res.Body.Close()
 
-	var body, berr = ioutil.ReadAll(res.Body)
+	var body, berr = io.ReadAll(res.Body)
 	if berr != nil {
 		return nil, berr
 	}
@@ -631,7 +691,7 @@ func (c *WmClient) internalGet(endpoint string) ([]byte, error) {
 	return body, nil
 }
 
-func (c *WmClient) internalLookup(request Request, path string) (*JSONDeviceData, error) {
+func (c *WmClient) internalLookup(ctx context.Context, request Request, path string) (*JSONDeviceData, error) {
 	var deviceData = JSONDeviceData{}
 	url := c.createURL(path)
 
@@ -640,12 +700,12 @@ func (c *WmClient) internalLookup(request Request, path string) (*JSONDeviceData
 		return nil, merr
 	}
 
-	httpreq, herr := http.NewRequest("POST", url, bytes.NewBuffer(reqbody))
+	httpreq, herr := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(reqbody))
 	if herr != nil {
 		return nil, herr
 	}
 
-	httpreq.Header.Set("User-Agent", getWmClientUserAgent(httpreq.UserAgent()))
+	httpreq.Header.Set(userAgentHeader, getWmClientUserAgent(""))
 
 	res, err := c.httpClient.Load().Do(httpreq)
 	if err != nil {
@@ -654,7 +714,7 @@ func (c *WmClient) internalLookup(request Request, path string) (*JSONDeviceData
 
 	defer res.Body.Close()
 
-	var resbody, berr = ioutil.ReadAll(res.Body)
+	var resbody, berr = io.ReadAll(res.Body)
 	if berr != nil {
 		return nil, berr
 	}
@@ -746,6 +806,7 @@ func checkData(data *JSONInfoData) bool {
 
 // SetHTTPTimeout sets the connection and transfer timeouts for this client in seconds.
 // A value <= 0 selects the default (10 s for the connection, 60 s for the transfer).
+// The transfer timeout limits the whole request, including the wait for the response headers.
 // It is safe to call it while other goroutines use the client: requests already started keep the previous timeouts.
 func (c *WmClient) SetHTTPTimeout(connection int, transfer int) {
 	connTimeout := defaultConnTimeout
@@ -766,171 +827,174 @@ func (c *WmClient) SetHTTPTimeout(connection int, transfer int) {
 
 // GetAllOSes returns a slice of all devices device_os capabilities in WM server
 func (c *WmClient) GetAllOSes() ([]string, error) {
-	if err := c.loadDeviceOsesData(); err != nil {
+	oses, _, err := c.deviceOsesData()
+	if err != nil {
 		return nil, err
 	}
-
-	c.deviceOsesMutex.Lock()
-	retVal := append([]string(nil), c.deviceOses...)
-	c.deviceOsesMutex.Unlock()
-	return retVal, nil
+	return append([]string(nil), oses...), nil
 }
 
 // GetAllVersionsForOS returns a slice of an aggregate containing device_os_version for the given os_name
 func (c *WmClient) GetAllVersionsForOS(osName string) ([]string, error) {
-	if err := c.loadDeviceOsesData(); err != nil {
+	_, verMap, err := c.deviceOsesData()
+	if err != nil {
 		return nil, err
 	}
-
-	c.deviceOsesMutex.Lock()
-	if val, ok := c.deviceOsVerMap[osName]; ok {
-		// Now, remove all empty version fields
-		osval := make([]string, 0, len(val))
-		for _, v := range val {
-			if v != "" {
-				osval = append(osval, v)
-			}
-		}
-		c.deviceOsesMutex.Unlock()
-		return osval, nil
+	val, ok := verMap[osName]
+	if !ok {
+		return nil, fmt.Errorf("Error getting data from WM server: %s does not exist", osName)
 	}
-	c.deviceOsesMutex.Unlock() // unlock here is if block is not traversed
-
-	return nil, fmt.Errorf("Error getting data from WM server: %s does not exist", osName)
+	// remove all empty version fields
+	osval := make([]string, 0, len(val))
+	for _, v := range val {
+		if v != "" {
+			osval = append(osval, v)
+		}
+	}
+	return osval, nil
 }
 
-func (c *WmClient) loadDeviceOsesData() error {
+// deviceOsesData returns the OS list and the OS -> versions map. It downloads them on first use, and again after
+// a clear. Only one download runs at a time. The returned data must not be modified.
+func (c *WmClient) deviceOsesData() ([]string, map[string][]string, error) {
 	if c.closed.Load() {
-		return ErrClientClosed
+		return nil, nil, ErrClientClosed
 	}
+	c.osesLoadMutex.Lock()
+	defer c.osesLoadMutex.Unlock()
 
-	// We lock the shared makeModel cache
 	c.deviceOsesMutex.Lock()
-	if len(c.deviceOses) > 0 {
-		c.deviceOsesMutex.Unlock()
-		return nil
+	oses, verMap := c.deviceOses, c.deviceOsVerMap
+	c.deviceOsesMutex.Unlock()
+	if len(oses) > 0 {
+		return oses, verMap, nil
 	}
 
-	// if makeModel cache is empty unlock it
-	c.deviceOsesMutex.Unlock()
-
+	gen := c.cacheGen.Load()
 	var osVersionModels []JSONDeviceOsVersions
 	var body, berr = c.internalGet("/v2/alldeviceosversions/json")
 	if berr != nil {
-		return berr
+		return nil, nil, berr
+	}
+	if merror := json.Unmarshal(body, &osVersionModels); merror != nil {
+		return nil, nil, merror
 	}
 
-	var merror = json.Unmarshal(body, &osVersionModels)
-	if merror != nil {
-		return merror
-	}
-	var ovMap = make(map[string][]string)
-	var ov = make([]string, 0)
-
+	verMap = make(map[string][]string)
+	oses = make([]string, 0)
 	for _, ovModel := range osVersionModels {
-
-		if _, ok := ovMap[ovModel.OsName]; !ok {
-			ov = append(ov, ovModel.OsName)
+		if _, ok := verMap[ovModel.OsName]; !ok {
+			oses = append(oses, ovModel.OsName)
 		}
-
-		ovMap[ovModel.OsName] = append(ovMap[ovModel.OsName], ovModel.OsVersion)
+		verMap[ovModel.OsName] = append(verMap[ovModel.OsName], ovModel.OsVersion)
 	}
 
-	c.deviceOsesMutex.Lock()
-	c.deviceOsVerMap = ovMap
-	c.deviceOses = ov
-	c.deviceOsesMutex.Unlock()
-	return nil
+	// store the lists only if no clear (server reload) happened during the download
+	c.clearMu.RLock()
+	if c.cacheGen.Load() == gen {
+		c.deviceOsesMutex.Lock()
+		c.deviceOsVerMap = verMap
+		c.deviceOses = oses
+		c.deviceOsesMutex.Unlock()
+	}
+	c.clearMu.RUnlock()
+	return oses, verMap, nil
 }
 
 // GetAllDeviceMakes returns a slice of all devices brand_name capabilities in WM server
 func (c *WmClient) GetAllDeviceMakes() ([]string, error) {
-	if err := c.loadDeviceMakesData(); err != nil {
+	makes, _, err := c.deviceMakesData()
+	if err != nil {
 		return nil, err
 	}
-
-	c.deviceMakesMutex.Lock()
-	retVal := append([]string(nil), c.deviceMakes...)
-	c.deviceMakesMutex.Unlock()
-	return retVal, nil
+	return append([]string(nil), makes...), nil
 }
 
 // GetAllDevicesForMake returns a slice of an aggregate containing model_names and marketing_names for the given brand_name
 func (c *WmClient) GetAllDevicesForMake(brandName string) ([]JSONModelMktName, error) {
-	if err := c.loadDeviceMakesData(); err != nil {
+	_, makesMap, err := c.deviceMakesData()
+	if err != nil {
 		return nil, err
 	}
-
-	c.deviceMakesMutex.Lock()
-	if val, ok := c.deviceMakesMap[brandName]; ok {
-		retVal := append([]JSONModelMktName(nil), val...)
-		c.deviceMakesMutex.Unlock()
-		return retVal, nil
+	val, ok := makesMap[brandName]
+	if !ok {
+		return nil, fmt.Errorf("Error getting data from WM server: %s does not exist", brandName)
 	}
-	c.deviceMakesMutex.Unlock()
-
-	return nil, fmt.Errorf("Error getting data from WM server: %s does not exist", brandName)
+	return append([]JSONModelMktName(nil), val...), nil
 }
 
-func (c *WmClient) loadDeviceMakesData() error {
+// deviceMakesData returns the brand list and the brand -> models map. It downloads them on first use, and again
+// after a clear. Only one download runs at a time. The returned data must not be modified.
+func (c *WmClient) deviceMakesData() ([]string, map[string][]JSONModelMktName, error) {
 	if c.closed.Load() {
-		return ErrClientClosed
+		return nil, nil, ErrClientClosed
 	}
+	c.makesLoadMutex.Lock()
+	defer c.makesLoadMutex.Unlock()
 
-	// We lock the shared makeModel cache
 	c.deviceMakesMutex.Lock()
-	if len(c.deviceMakes) > 0 {
-		c.deviceMakesMutex.Unlock()
-		return nil
+	makes, makesMap := c.deviceMakes, c.deviceMakesMap
+	c.deviceMakesMutex.Unlock()
+	if len(makes) > 0 {
+		return makes, makesMap, nil
 	}
 
-	// if makeModel cache is empty unlock it
-	c.deviceMakesMutex.Unlock()
-
+	gen := c.cacheGen.Load()
 	var mkModels []JSONMakeModel
 	var body, berr = c.internalGet("/v2/alldevices/json")
 	if berr != nil {
-		return berr
+		return nil, nil, berr
+	}
+	if merror := json.Unmarshal(body, &mkModels); merror != nil {
+		return nil, nil, merror
 	}
 
-	var merror = json.Unmarshal(body, &mkModels)
-	if merror != nil {
-		return merror
-	}
-
-	var dmMap = make(map[string][]JSONModelMktName)
-	var dm = make([]string, 0)
-
+	makesMap = make(map[string][]JSONModelMktName)
+	makes = make([]string, 0)
 	for _, mkModel := range mkModels {
-		if _, ok := dmMap[mkModel.BrandName]; !ok {
-			dm = append(dm, mkModel.BrandName)
+		if _, ok := makesMap[mkModel.BrandName]; !ok {
+			makes = append(makes, mkModel.BrandName)
 		}
-		dmMap[mkModel.BrandName] = append(dmMap[mkModel.BrandName], JSONModelMktName{mkModel.ModelName, mkModel.MarketingName})
+		makesMap[mkModel.BrandName] = append(makesMap[mkModel.BrandName], JSONModelMktName{mkModel.ModelName, mkModel.MarketingName})
 	}
 
-	c.deviceMakesMutex.Lock()
-	c.deviceMakesMap = dmMap
-	c.deviceMakes = dm
-	c.deviceMakesMutex.Unlock()
-	return nil
+	// store the lists only if no clear (server reload) happened during the download
+	c.clearMu.RLock()
+	if c.cacheGen.Load() == gen {
+		c.deviceMakesMutex.Lock()
+		c.deviceMakesMap = makesMap
+		c.deviceMakes = makes
+		c.deviceMakesMutex.Unlock()
+	}
+	c.clearMu.RUnlock()
+	return makes, makesMap, nil
 }
 
-// If given ltime is different from client internal one, all caches are cleared and client last load time is updated
-func (c *WmClient) clearCachesIfNeeded(ltime string) {
+// clearCachesIfNeeded clears all caches when ltime shows that the server has loaded new WURFL data.
+// ltime is the time of the last data load on the server, in the time.ANSIC layout and in the server's local time.
+// If ltime and the client value both parse, only a later ltime clears: an earlier one comes from a response
+// made before the last reload and is ignored. If one of them does not parse, any change clears.
+// If it clears the caches, it returns the new cache generation and true.
+func (c *WmClient) clearCachesIfNeeded(ltime string) (uint64, bool) {
 	if len(ltime) == 0 {
-		return
+		return 0, false
 	}
 
 	c.ltimeMutex.Lock()
-	changed := c.clientLtime != ltime
-	if changed {
-		c.clientLtime = ltime
+	defer c.ltimeMutex.Unlock()
+	if ltime == c.clientLtime {
+		return 0, false
 	}
-	c.ltimeMutex.Unlock()
-
-	if changed {
-		c.clearCache()
+	t, err := time.Parse(time.ANSIC, ltime)
+	if err != nil {
+		t = time.Time{}
 	}
+	if !t.IsZero() && !c.clientLtimeT.IsZero() && !t.After(c.clientLtimeT) {
+		return 0, false
+	}
+	c.clientLtime = ltime
+	c.clientLtimeT = t
+	return c.clearCache(), true
 }
 
 /*

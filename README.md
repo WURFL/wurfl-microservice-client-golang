@@ -192,15 +192,31 @@ Caching is off by default. `SetCacheSize(n)` enables two LRU caches: one for hea
 - `SetCacheType(wmclient.CacheTypePlain)` (default) uses the header values as cache key. It is the fastest option.
 - `SetCacheType(wmclient.CacheTypeMD5Hashed)` uses the MD5 digest of the header values as cache key. Each key is then 32 bytes, whatever the length of the headers, at the cost of a hash on every lookup.
 - `GetCacheType()` returns the selected cache key type.
-- `GetCacheStats()` and `ResetCacheStats()` give the hit/miss counters.
+- `GetCacheStats()` and `ResetCacheStats()` give the hit/miss counters. Only lookups made while the cache is enabled are counted, and a miss is counted only when the request to the WM server succeeds. Each clear of the caches (for example a server data reload) also resets the counters.
 
 The `*JSONDeviceData` returned by a lookup can be shared with the cache and with other callers: do not modify it.
+
+## Server data reload
+
+Each WM server response contains `ltime`, the time when the server loaded its WURFL data (for example `Thu Dec 10 08:57:48 2026`). When the client sees a later `ltime`, it clears its caches, the make/model and OS lists, and the cache statistics.
+
+- The client sees `ltime` only on a cache miss and in `GetInfo()`. A client whose lookups are all cache hits does not see a reload: call `GetInfo()` from time to time to detect it.
+- An earlier `ltime` comes from a response that the server made before its last reload. The client ignores it and does not cache that result.
+- `ltime` is in the server's local time and has no time zone: all the WM servers that one client uses must run in the same time zone. With several servers, the client clears its caches once for each new load time.
+- A reload in the same second as the previous one is not detected. If the server clock goes back, the client ignores reloads until the clock passes the last `ltime`.
+- If `ltime` is not in this format, any change of the value clears the caches.
 
 # Concurrency
 
 A `WmClient` is safe for concurrent use by multiple goroutines, including the setter methods. `StaticCaps`, `VirtualCaps` and `ImportantHeaders` are set by `Create` and must be treated as read-only.
 
 After `DestroyConnection()`, the client methods return `wmclient.ErrClientClosed`.
+
+# Timeouts and context
+
+`SetHTTPTimeout(connection, transfer)` sets the timeouts in seconds (defaults: 10 s and 60 s). The transfer timeout limits the whole request, including the wait for the response headers.
+
+`LookupUserAgentCtx`, `LookupHeadersCtx`, `LookupRequestCtx` and `LookupDeviceIDCtx` take a `context.Context` that limits and can cancel the request to the WM server. The methods without `Ctx` use `context.Background()`.
 
 # Running the tests
 

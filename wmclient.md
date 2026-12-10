@@ -224,8 +224,11 @@ for the given os_name
 func (c *WmClient) GetCacheStats() (*JSONStatsData, error)
 ```
 GetCacheStats returns cache hit/miss statistics for both user-agent and device
-ID caches. Returns a JSONStatsData struct containing all cache statistics and
-client information
+ID caches. Only lookups made while the cache is enabled (SetCacheSize) are
+counted, and a miss is counted only when the request to the WM server succeeds.
+The counters are reset by ResetCacheStats and each time the caches are cleared
+(SetRequested*Capabilities methods, server data reload). The returned error is
+always nil.
 
 #### func (*WmClient) GetCacheType
 
@@ -267,6 +270,14 @@ LookupDeviceID - Searches WURFL device data using its wurfl_id value. The
 returned data can be shared with the client cache and other callers: do not
 modify it.
 
+#### func (*WmClient) LookupDeviceIDCtx
+
+```go
+func (c *WmClient) LookupDeviceIDCtx(ctx context.Context, deviceID string) (*JSONDeviceData, error)
+```
+LookupDeviceIDCtx is LookupDeviceID with a context. The context limits and
+can cancel the request to the WM server; it is not used on a cache hit.
+
 #### func (*WmClient) LookupHeaders
 
 ```go
@@ -275,6 +286,14 @@ func (c *WmClient) LookupHeaders(headers map[string]string) (*JSONDeviceData, er
 LookupHeaders - detects a device and returns its data in JSON format. Header
 names are case insensitive. The returned data can be shared with the client
 cache and other callers: do not modify it.
+
+#### func (*WmClient) LookupHeadersCtx
+
+```go
+func (c *WmClient) LookupHeadersCtx(ctx context.Context, headers map[string]string) (*JSONDeviceData, error)
+```
+LookupHeadersCtx is LookupHeaders with a context. The context limits and
+can cancel the request to the WM server; it is not used on a cache hit.
 
 #### func (*WmClient) LookupRequest
 
@@ -285,6 +304,14 @@ LookupRequest - detects a device and returns its data in JSON format. The
 returned data can be shared with the client cache and other callers: do not
 modify it.
 
+#### func (*WmClient) LookupRequestCtx
+
+```go
+func (c *WmClient) LookupRequestCtx(ctx context.Context, request http.Request) (*JSONDeviceData, error)
+```
+LookupRequestCtx is LookupRequest with a context. The context limits and
+can cancel the request to the WM server; it is not used on a cache hit.
+
 #### func (*WmClient) LookupUserAgent
 
 ```go
@@ -293,6 +320,14 @@ func (c *WmClient) LookupUserAgent(userAgent string) (*JSONDeviceData, error)
 LookupUserAgent - Searches WURFL device data using the given user-agent for
 detection. The returned data can be shared with the client cache and other
 callers: do not modify it.
+
+#### func (*WmClient) LookupUserAgentCtx
+
+```go
+func (c *WmClient) LookupUserAgentCtx(ctx context.Context, userAgent string) (*JSONDeviceData, error)
+```
+LookupUserAgentCtx is LookupUserAgent with a context. The context limits and
+can cancel the request to the WM server; it is not used on a cache hit.
 
 #### func (*WmClient) ResetCacheStats
 
@@ -327,7 +362,8 @@ func (c *WmClient) SetHTTPTimeout(connection int, transfer int)
 ```
 SetHTTPTimeout sets the connection and transfer timeouts for this client in
 seconds. A value <= 0 selects the default (10 s for the connection, 60 s for the
-transfer). It is safe to call it while other goroutines use the client: requests
+transfer). The transfer timeout limits the whole request, including the wait for
+the response headers. It is safe to call it while other goroutines use the client: requests
 already started keep the previous timeouts.
 
 #### func (*WmClient) SetRequestedCapabilities

@@ -29,6 +29,13 @@ type stubServer struct {
 	ltime    string
 	lastBody map[string][]byte // last request body per endpoint path
 	lastUA   map[string]string // last User-Agent header per endpoint path
+	holds    map[string]*stubHold
+}
+
+// stubHold makes the next request to one endpoint wait after it has read the stub ltime.
+type stubHold struct {
+	arrived chan struct{}
+	release chan struct{}
 }
 
 var stubImportantHeaders = []string{
@@ -66,6 +73,7 @@ func newStubServer(t testing.TB, prefix string) *stubServer {
 		ltime:    "ltime-1",
 		lastBody: map[string][]byte{},
 		lastUA:   map[string]string{},
+		holds:    map[string]*stubHold{},
 	}
 	s.srv = httptest.NewServer(http.HandlerFunc(s.handle))
 	t.Cleanup(s.srv.Close)
@@ -105,6 +113,18 @@ func (s *stubServer) setLtime(l string) {
 	s.ltime = l
 }
 
+// hold makes the next request to path read the stub ltime when it arrives and then wait
+// until release is called. The returned channel is closed when that request has arrived.
+// This simulates a response that the server made before a reload, but that arrives late.
+func (s *stubServer) hold(path string) (arrived <-chan struct{}, release func()) {
+	h := &stubHold{arrived: make(chan struct{}), release: make(chan struct{})}
+	s.mu.Lock()
+	s.holds[path] = h
+	s.mu.Unlock()
+	var once sync.Once
+	return h.arrived, func() { once.Do(func() { close(h.release) }) }
+}
+
 func (s *stubServer) count(path string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -137,7 +157,14 @@ func (s *stubServer) handle(w http.ResponseWriter, r *http.Request) {
 	faultBody := s.body[path]
 	delay := s.delay
 	ltime := s.ltime
+	h := s.holds[path]
+	delete(s.holds, path)
 	s.mu.Unlock()
+
+	if h != nil {
+		close(h.arrived)
+		<-h.release
+	}
 
 	if delay > 0 {
 		time.Sleep(delay)
@@ -182,13 +209,16 @@ func (s *stubServer) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, []JSONMakeModel{
 			{BrandName: "Apple", ModelName: "iPhone", MarketingName: "iPhone"},
 			{BrandName: "Apple", ModelName: "iPad"},
-			{BrandName: "Samsung", ModelName: "SM-G991B", MarketingName: "Galaxy S21"},
+			// The marketing name carries the ltime, so tests can see which data version was stored.
+			{BrandName: "Samsung", ModelName: "SM-G991B", MarketingName: "ltime:" + ltime},
 		})
 	case epOSes:
 		writeJSON(w, []JSONDeviceOsVersions{
 			{OsName: "Android", OsVersion: "11.0"},
 			{OsName: "Android", OsVersion: ""},
 			{OsName: "iOS", OsVersion: "17.0"},
+			// This version carries the ltime, so tests can see which data version was stored.
+			{OsName: "iOS", OsVersion: "ltime:" + ltime},
 		})
 	default:
 		w.WriteHeader(http.StatusNotFound)

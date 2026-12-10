@@ -547,7 +547,7 @@ func TestLookupRequestWithSpecificCaps(t *testing.T) {
 
 }
 
-// WPC-170
+// Header names are matched case-insensitively.
 func TestLookupHeaderMixedCase(t *testing.T) {
 	client := createTestClient(t)
 	reqCaps := []string{"brand_name", "is_wireless_device", "pointing_method", "model_name"}
